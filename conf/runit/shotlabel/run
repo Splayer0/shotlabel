@@ -1,0 +1,8 @@
+#!/bin/sh
+# runit user service for shotlabel.
+#   mkdir -p ~/.config/runit/shotlabel
+#   cp conf/runit/shotlabel/run ~/.config/runit/shotlabel/run && chmod +x ~/.config/runit/shotlabel/run
+#   sv up ~/.config/runit/shotlabel      (or start runsvdir on that path at login)
+exec 2>&1
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+exec "${HOME}/.local/bin/shotlabel" daemon

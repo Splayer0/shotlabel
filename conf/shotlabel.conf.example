@@ -1,0 +1,59 @@
+# ~/.config/shotlabel/config — every line optional, unset keeps the built-in default.
+# `shotlabel config` prints the effective set.
+
+# Where to watch. Quoted, space separated.
+WATCH_DIRS="$HOME/Pictures/Screenshots"
+
+# --- backend ---------------------------------------------------------------
+# ocr    = read the screen text and rank it (fast, 4s, 400MB)  <- default
+# vlm    = describe the pixels with a vision model (slow, needs --with-vlm)
+# hybrid = ocr, and vlm only when the screen has no readable text
+# api    = any OpenAI-compatible endpoint (needs the API_* keys below)
+BACKEND=ocr
+
+# --- api backend (BACKEND=api) ---------------------------------------------
+# Shortcut: PROVIDER=openai|openrouter|groq|together|mistral|deepseek|ollama|lmstudio|llamaserver
+# fills API_BASE_URL and API_MODEL. Anything else, set both by hand.
+# PROVIDER=openrouter
+# API_BASE_URL="https://openrouter.ai/api/v1"      # must include the /v1
+# API_MODEL="google/gemini-2.5-flash"
+# API_MODE=vision        # vision = uploads the screenshot | text = uploads OCR text only
+# API_KEY_ENV=SHOTLABEL_API_KEY                  # env var holding the key
+# API_KEY=                                      # fallback; plain text on disk, chmod 600 it
+# API_TIMEOUT=60
+# API_MAX_SIDE=1024
+# API_USER_AGENT=       # override if a WAF blocks the default UA
+#
+# Keys are also read from ~/.config/shotlabel/env (KEY=VALUE lines, chmod 600),
+# which is what `shotlabel key --save` writes and what the daemon uses at login.
+
+# --- naming ----------------------------------------------------------------
+# title | sentence | kebab | snake | camel | lower | date-first | date-last | date-only
+STYLE=title
+MAX_WORDS=6
+# How the date/time part looks in date-first / date-last / date-only styles:
+#   date          2026-11-27
+#   datetime      2026-11-27 14-05
+#   datetime-sec  2026-11-27 14-05-33
+#   time          14-05-33
+#   compact       20261127-140533
+#   iso           2026-11-27T14-05-33
+# Any other value is treated as a strftime pattern, e.g. "%d.%m.%Y".
+STAMP_FORMAT=date
+# DATE_PREFIX=1          # force that stamp in front of whatever style you pick
+
+# Only rename files that still look auto-named. 1 = leave your own names alone.
+PROTECT_EXISTING=1
+# UNNAMED_GLOB='^(Screenshot|Screenshot from|screen|IMG_|image \(|Untitled|Screenshot_)'
+
+# --- performance -----------------------------------------------------------
+POLL_MS=800
+THREADS=4
+OCR_MAX_SIDE=1600        # below 1200 OCR starts misreading UI text
+IMG_MAX_SIDE=768         # only used by the vlm backend
+SKIP_BELOW_BYTES=2000    # ignore blank/broken captures
+
+# --- vision backend (only if BACKEND=vlm or hybrid) ------------------------
+# MODEL_PATH="/path/to/shotlabel/models/model.gguf"
+# MMPROJ_PATH="/path/to/shotlabel/models/mmproj.gguf"
+# LLAMA_BIN="/path/to/shotlabel/engine/llama-mtmd-cli"

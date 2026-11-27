@@ -1,0 +1,15 @@
+.venv/
+engine/
+models/
+bench/models/
+bench/tmp/
+bench/cpu/
+bench/vulkan/
+bench/ocr/
+bench/testimg
+testimg/
+__pycache__/
+*.pyc
+bench/vk/
+bench/*/lib*.so
+bench/*/llama-*

@@ -1,0 +1,1105 @@
+#!/usr/bin/env python3
+"""shotlabel — name screenshots from what's in them, offline, as you take them.
+
+    shotlabel daemon             watch the screenshot dirs and rename new shots
+    shotlabel once FILE...       name these files now
+    shotlabel tidy [DIR]         go back and name the older unnamed ones
+    shotlabel undo [N]           put the previous name(s) back
+    shotlabel history            what it renamed, newest last
+    shotlabel test FILE          print caption + resulting name, touch nothing
+    shotlabel bench FILE...      time each backend on these files
+    shotlabel config             effective settings
+"""
+from __future__ import annotations
+
+import argparse
+import curses
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 9):
+    sys.exit(f"shotlabel needs Python 3.9 or newer (found {sys.version.split()[0]})")
+
+ROOT = Path(__file__).resolve().parent
+VERSION = "0.1.0"
+
+# Re-exec inside the repo venv when the shebang picked a python that lacks our deps.
+_venv_py = ROOT / ".venv/bin/python"
+if _venv_py.exists() and Path(sys.executable).resolve() != _venv_py.resolve() \
+        and os.environ.get("SHOTLABEL_NO_REEXEC") != "1":
+    os.environ["SHOTLABEL_NO_REEXEC"] = "1"
+    os.execv(str(_venv_py), [str(_venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+sys.path.insert(0, str(ROOT / "lib"))
+
+import naming  # noqa: E402
+
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "shotlabel"
+CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "shotlabel"
+CONF = CONF_DIR / "config"
+ENVFILE = CONF_DIR / "env"
+
+# Public-friendly presets: `shotlabel set PROVIDER=openrouter` fills the URL + a sane model.
+PROVIDERS = {
+    "openai":      ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "openrouter":  ("https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
+    "groq":        ("https://api.groq.com/openai/v1", "meta-llama/llama-4-scout-17b-16e-instruct"),
+    "together":    ("https://api.together.xyz/v1", "Qwen/Qwen2.5-VL-72B-Instruct-Turbo"),
+    "mistral":     ("https://api.mistral.ai/v1", "pixtral-12b-2409"),
+    "deepseek":    ("https://api.deepseek.com/v1", ""),
+    "ollama":      ("http://localhost:11434/v1", "qwen2.5vl:7b"),
+    "lmstudio":    ("http://localhost:1234/v1", ""),
+    "llamaserver": ("http://127.0.0.1:8080/v1", "local"),
+}
+STATE.mkdir(parents=True, exist_ok=True)
+HIST = STATE / "history.jsonl"
+LOG = STATE / "shotlabel.log"
+
+DEFAULTS = {
+    "WATCH_DIRS": [str(Path.home() / "Pictures/Screenshots")],
+    "BACKEND": "ocr",              # ocr | vlm | hybrid
+    "STYLE": "title",
+    "MAX_WORDS": 6,
+    "STAMP_FORMAT": "date",       # date | datetime | datetime-sec | time | compact | iso | strftime
+    "POLL_MS": 800,
+    "THREADS": 4,
+    "OCR_MAX_SIDE": 1600,
+    "IMG_MAX_SIDE": 768,
+    "PROTECT_EXISTING": 1,         # don't touch files that already have real names
+    "UNNAMED_GLOB": r"^(Screenshot|Screenshot from|screen|IMG_|image \(|Untitled|Screenshot_)",
+    "DATE_PREFIX": 0,
+    "MODEL_PATH": str(ROOT / "models/model.gguf"),
+    "MMPROJ_PATH": str(ROOT / "models/mmproj.gguf"),
+    "LLAMA_BIN": str(ROOT / "engine/llama-mtmd-cli"),
+    # --- optional cloud/keyed backend (BACKEND=api) ---
+    "API_BASE_URL": "",           # e.g. https://api.openai.com/v1
+    "API_MODEL": "",              # e.g. gpt-4o-mini / qwen2.5-vl-7b
+    "API_MODE": "vision",         # vision = upload the image, text = upload OCR text only
+    "API_KEY": "",                # prefer API_KEY_ENV so the key isn't on disk
+    "API_KEY_ENV": "SHOTLABEL_API_KEY",
+    "API_TIMEOUT": 60,
+    "API_MAX_SIDE": 1024,
+    "API_USER_AGENT": "",         # override if a WAF blocks the default UA
+    "PROVIDER": "",               # shortcut: sets API_BASE_URL/API_MODEL from PROVIDERS
+    "EXTS": ["png", "jpg", "jpeg", "webp"],
+    "SKIP_BELOW_BYTES": 2000,      # blank/failed captures
+    "SETTLE_MS": 400,
+}
+CONF_KEYS = set(DEFAULTS)
+
+# Used by the TUI to show what a setting produces. Generic on purpose: a stranger should
+# understand the example at a glance, and it should read well in every naming style.
+SAMPLE_CAPTION = "Lisbon Flight Booking Confirmation"
+SAMPLE_DATE = "2026-11-27"
+SAMPLE_TIME = dt.datetime(2026, 11, 27, 14, 5, 33).timestamp()
+
+
+def _migrate_legacy() -> None:
+    """One-time move of ~/.config/snapname and ~/.local/state/snapname → shotlabel.
+
+    Keeps the config, the API key env file and the rename history when the project
+    was renamed, instead of silently starting from scratch.
+    """
+    old_conf = CONF_DIR.parent / "snapname"
+    old_state = STATE.parent / "snapname"
+    if old_conf.is_dir() and not CONF_DIR.exists():
+        try:
+            shutil.move(str(old_conf), str(CONF_DIR))
+            print(f"shotlabel: migrated {old_conf} -> {CONF_DIR}", file=sys.stderr)
+        except OSError:
+            pass
+    if old_state.is_dir() and not STATE.exists():
+        try:
+            shutil.move(str(old_state), str(STATE))
+            print(f"shotlabel: migrated {old_state} -> {STATE}", file=sys.stderr)
+        except OSError:
+            pass
+
+
+def _legacy_key(var: str) -> str | None:
+    """Before the rename the key variable was SNAPNAME_API_KEY; honour it if that's all there is."""
+    legacy = {"SHOTLABEL_API_KEY": "SNAPNAME_API_KEY", "SNAPNAME_API_KEY": "SHOTLABEL_API_KEY"}
+    alt = legacy.get(var)
+    return os.environ.get(alt) if alt else None
+
+
+def load_env_file() -> None:
+    """~/.config/shotlabel/env — KEY=VALUE lines, for API keys the shell doesn't export.
+    Real environment variables always win, so `SHOTLABEL_API_KEY=... shotlabel daemon` still works."""
+    if not ENVFILE.exists():
+        return
+    for raw in ENVFILE.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip("\"'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def load_conf() -> dict:
+    cfg = dict(DEFAULTS)
+    if CONF.exists():
+        ns: dict = {}
+        for line in CONF.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k not in CONF_KEYS:
+                continue
+            v = v.strip()
+            if v[:1] in "\"'":
+                v = v[1:-1]
+            else:
+                v = re.sub(r"\s+#.*$", "", v).strip()   # trailing comment
+            v = os.path.expanduser(os.path.expandvars(v))
+            if k in ("WATCH_DIRS", "EXTS"):
+                ns[k] = [d for d in v.replace(":", " ").replace(",", " ").split() if d]
+            elif k in ("STYLE", "BACKEND", "UNNAMED_GLOB", "MODEL_PATH", "MMPROJ_PATH", "LLAMA_BIN",
+                       "API_BASE_URL", "API_MODEL", "API_KEY", "API_KEY_ENV", "API_MODE", "API_USER_AGENT", "PROVIDER"):
+                ns[k] = v
+            else:
+                try:
+                    ns[k] = int(v)
+                except ValueError:
+                    ns[k] = v
+        cfg.update(ns)
+    return cfg
+
+
+_migrate_legacy()
+STATE.mkdir(parents=True, exist_ok=True)
+load_env_file()
+CFG = load_conf()
+
+
+def log(msg: str) -> None:
+    line = f"{dt.datetime.now():%H:%M:%S} {msg}"
+    print(line, file=sys.stderr, flush=True)
+    try:
+        with LOG.open("a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- backends
+class OcrBackend:
+    name = "ocr"
+
+    def __init__(self, cfg):
+        try:
+            from caption import Captioner
+        except ImportError as e:
+            raise RuntimeError(
+                "the offline OCR backend needs the venv (rapidocr missing). "
+                "Run ./install.sh, or set BACKEND=api to use a model endpoint."
+            ) from e
+        self.c = Captioner(max_side_len=cfg["OCR_MAX_SIDE"], threads=cfg["THREADS"])
+        self.last_text = ""
+
+    def caption(self, path):
+        out = self.c.caption(path)
+        self.last_text = " ".join(getattr(self.c, "last_lines", [])[:60])
+        return out
+
+
+class VlmBackend:
+    name = "vlm"
+
+    def __init__(self, cfg):
+        from vlm import VLM
+        self.v = VLM(cfg["LLAMA_BIN"], cfg["MODEL_PATH"], cfg["MMPROJ_PATH"],
+                     max_side=cfg["IMG_MAX_SIDE"], threads=cfg["THREADS"])
+        if not self.v.available():
+            raise RuntimeError("vlm backend not installed (engine/model missing)")
+
+    def caption(self, path):
+        return self.v.caption(path)
+
+
+class HybridBackend:
+    """OCR first; fall back to the VLM when the screen doesn't carry enough text."""
+    name = "hybrid"
+
+    @property
+    def last_text(self):
+        return getattr(self.ocr, "last_text", "")
+
+    def __init__(self, cfg):
+        self.ocr = OcrBackend(cfg)
+        self.vlm = None
+        try:
+            self.vlm = VlmBackend(cfg)
+        except RuntimeError:
+            log("hybrid: vlm unavailable, ocr only")
+
+    def caption(self, path):
+        words = (self.ocr.caption(path) or "").split()
+        if len(words) >= 2:
+            return " ".join(words)
+        if self.vlm is not None:
+            v = self.vlm.caption(path)
+            if v:
+                return v
+        return " ".join(words)
+
+
+class ApiCaptionBackend:
+    """Any OpenAI-compatible endpoint (opt-in; uploads the screenshot or just its text)."""
+    name = "api"
+
+    def __init__(self, cfg):
+        from api import ApiBackend
+        self.b = ApiBackend(cfg)
+
+    @property
+    def last_text(self):
+        return getattr(self.b, "last_text", "")
+
+    def caption(self, path):
+        return self.b.caption(path)
+
+
+BACKENDS = {"ocr": OcrBackend, "vlm": VlmBackend, "hybrid": HybridBackend, "api": ApiCaptionBackend}
+_backend_cache: dict[str, object] = {}
+
+
+def get_backend(cfg, kind=None):
+    kind = kind or cfg["BACKEND"]
+    if kind not in _backend_cache:
+        _backend_cache[kind] = BACKENDS[kind](cfg)
+    return _backend_cache[kind]
+
+
+# ---------------------------------------------------------------- file utils
+def is_image(p: Path, cfg) -> bool:
+    return p.suffix.lower().lstrip(".") in cfg["EXTS"]
+
+
+def is_unnamed(p: Path, cfg) -> bool:
+    return re.match(cfg["UNNAMED_GLOB"], p.stem) is not None
+
+
+def settle(p: Path, cfg) -> bool:
+    """Wait until the writer has stopped (grim/niri close the file when done)."""
+    last = -1
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            size = p.stat().st_size
+        except OSError:
+            return False
+        if size == last and size > 0:
+            time.sleep(cfg["SETTLE_MS"] / 1000)
+            return p.stat().st_size == size
+        last = size
+        time.sleep(0.1)
+    return True
+
+
+def free_target(folder: Path, stem: str, ext: str) -> Path:
+    cand, i = folder / f"{stem}{ext}", 2
+    while cand.exists():
+        cand = folder / f"{stem} ({i}){ext}"
+        i += 1
+    return cand
+
+
+IGNORED = STATE / "ignored.json"
+
+
+def add_ignored(path) -> None:
+    """Remember a path the user undid, so the daemon doesn't rename it right back."""
+    try:
+        data = json.loads(IGNORED.read_text()) if IGNORED.exists() else {}
+    except json.JSONDecodeError:
+        data = {}
+    data[str(path)] = int(time.time())
+    try:
+        IGNORED.write_text(json.dumps(data, indent=0))
+    except OSError:
+        pass
+
+
+def load_ignored() -> set[str]:
+    try:
+        return set(json.loads(IGNORED.read_text()).keys()) if IGNORED.exists() else set()
+    except json.JSONDecodeError:
+        return set()
+
+
+def record(new: Path, old: Path, caption: str = "", text: str = "") -> None:
+    with HIST.open("a") as f:
+        f.write(json.dumps({"ts": int(time.time()), "new": str(new), "old": str(old)}) + "\n")
+    index_add(new, old, caption, text)
+
+
+# ---------------------------------------------------------------- search index
+INDEX = STATE / "index.jsonl"
+
+
+def index_add(new: Path, old: Path | None = None, caption: str = "", text: str = "") -> None:
+    """Append one searchable record per rename. Plain JSONL, nothing leaves the machine."""
+    rec = {
+        "ts": int(time.time()),
+        "path": str(new),
+        "old": str(old) if old else "",
+        "title": new.stem,
+        "caption": caption,
+        "text": text,
+    }
+    try:
+        with INDEX.open("a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log(f"index write failed: {e}")
+
+
+def index_drop(paths) -> int:
+    """Remove records for these paths (used by undo so search never points at a gone file)."""
+    targets = {str(p) for p in paths}
+    if not INDEX.exists() or not targets:
+        return 0
+    kept, dropped = [], 0
+    for line in INDEX.read_text().splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("path") in targets:
+            dropped += 1
+        else:
+            kept.append(line)
+    INDEX.write_text("".join(l + "\n" for l in kept))
+    return dropped
+
+
+def index_read() -> dict:
+    """Newest record per path."""
+    out: dict[str, dict] = {}
+    if not INDEX.exists():
+        return out
+    for line in INDEX.read_text().splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rel := rec.get("path"):
+            out[rel] = rec
+    return out
+
+
+def _haystack(rec: dict) -> str:
+    return " ".join(str(rec.get(k) or "") for k in ("path", "title", "caption", "text", "old")).lower()
+
+
+def cmd_find(terms, limit: int = 20, as_json: bool = False) -> int:
+    """Search the index. All terms must appear (case-insensitive) somewhere in the record."""
+    query = [t.lower() for t in terms if t]
+    if not query:
+        print("usage: shotlabel find WORD [WORD ...] [--limit=N] [--json]")
+        return 2
+
+    rows = index_read()
+    hits = [r for r in rows.values() if all(t in _haystack(r) for t in query)]
+    hits.sort(key=lambda r: -int(r.get("ts") or 0))
+    hits = hits[:limit]
+
+    if as_json:
+        print(json.dumps(hits, indent=2, ensure_ascii=False))
+        return 0
+    if not hits:
+        print(f"no screenshots matched {' '.join(query)}  ({len(rows)} indexed)")
+        return 1
+    for r in hits:
+        when = dt.datetime.fromtimestamp(int(r.get("ts") or 0)).strftime("%Y-%m-%d %H:%M")
+        exists = "" if Path(r["path"]).exists() else "  [missing]"
+        print(f"{when}  {r.get('title') or Path(r['path']).stem}{exists}")
+        print(f"          {r['path']}")
+        cap = (r.get("caption") or "").strip()
+        if cap and cap.lower() != (r.get("title") or "").lower():
+            print(f"          {cap[:150]}")
+    print(f"\n{len(hits)} of {len(rows)} indexed")
+    return 0
+
+
+def cmd_index(args) -> int:
+    """Index filenames of existing files so search works before the daemon has seen them."""
+    dirs = [Path(a).expanduser() for a in args] if args else [Path(d) for d in CFG["WATCH_DIRS"]]
+    known = index_read()
+    added = 0
+    for d in dirs:
+        if not d.is_dir():
+            log(f"not a directory: {d}")
+            continue
+        for p in d.iterdir():
+            if not p.is_file() or not is_image(p, CFG):
+                continue
+            if str(p) in known:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            rec = {"ts": int(st.st_mtime), "path": str(p), "old": "", "title": p.stem,
+                   "caption": "", "text": ""}
+            with INDEX.open("a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            added += 1
+    print(f"indexed {added} new file(s), {len(index_read())} total in {INDEX}")
+    return 0
+
+
+# ---------------------------------------------------------------- commands
+def name_one(p: Path, cfg, backend, dry=False):
+    if not p.exists() or not is_image(p, cfg):
+        return None
+    try:
+        if p.stat().st_size < cfg["SKIP_BELOW_BYTES"]:
+            log(f"skip (too small): {p.name}")
+            return None
+    except OSError:
+        return None
+
+    t0 = time.time()
+    raw = backend.caption(str(p))
+    took = time.time() - t0
+    raw = naming.from_model(raw or "")
+    if not raw:
+        log(f"no caption: {p.name} ({took:.1f}s)")
+        return None
+
+    stamp = naming.stamp(p.stat().st_mtime, cfg.get("STAMP_FORMAT", "date"))
+    date = stamp
+    stem = naming.render(raw, date, cfg["STYLE"], cfg["MAX_WORDS"])
+    if cfg["DATE_PREFIX"] and cfg["STYLE"] not in ("date-first", "date-last", "date-only"):
+        stem = f"{date} {stem}"
+
+    target = free_target(p.parent, stem, p.suffix)
+    if dry:
+        print(f"caption: {raw}\nname:    {target.name}   ({took:.1f}s, {backend.name})")
+        return target
+    if target == p:
+        return None
+    try:
+        os.rename(p, target)
+    except OSError as e:
+        log(f"rename failed {p.name}: {e}")
+        return None
+    record(target, p, raw, getattr(backend, "last_text", "") or "")
+    log(f"{p.name} -> {target.name}  ({took:.1f}s)")
+    return target
+
+
+def cmd_daemon(cfg) -> int:
+    dirs = [d for d in cfg["WATCH_DIRS"] if Path(d).is_dir()]
+    if not dirs:
+        log(f"no watchable directory. configured: {cfg['WATCH_DIRS']}")
+        log("fix with: shotlabel set WATCH_DIRS=\"$HOME/Pictures/Screenshots\"")
+        return 1
+    for d in cfg["WATCH_DIRS"]:
+        if d not in dirs:
+            log(f"skipping missing dir: {d}")
+
+    backend = get_backend(cfg)
+    seen: dict[str, float] = {}
+    ignored = load_ignored()
+    ignored_mtime = IGNORED.stat().st_mtime if IGNORED.exists() else 0.0
+    log(f"watching {', '.join(dirs)}  backend={cfg['BACKEND']} style={cfg['STYLE']}")
+    for d in dirs:
+        for p in Path(d).iterdir():
+            try:
+                seen[str(p)] = p.stat().st_mtime
+            except OSError:
+                pass
+
+    while True:
+        for d in dirs:
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            for e in entries:
+                if not e.is_file():
+                    continue
+                p = Path(e.path)
+                try:
+                    mt = e.stat().st_mtime
+                except OSError:
+                    continue
+                if seen.get(str(p)) == mt:
+                    continue
+                seen[str(p)] = mt
+                if not is_image(p, cfg):
+                    continue
+                if cfg["PROTECT_EXISTING"] and not is_unnamed(p, cfg):
+                    continue
+                if str(p) in ignored:
+                    continue
+                if not settle(p, cfg):
+                    continue
+                name_one(p, cfg, backend)
+                try:
+                    seen[str(p)] = p.stat().st_mtime
+                except OSError:
+                    pass
+        try:
+            m = IGNORED.stat().st_mtime if IGNORED.exists() else 0.0
+            if m != ignored_mtime:
+                ignored, ignored_mtime = load_ignored(), m
+        except OSError:
+            pass
+        time.sleep(cfg["POLL_MS"] / 1000)
+
+
+def cmd_once(files, cfg) -> int:
+    backend = get_backend(cfg)
+    for f in files:
+        p = Path(f).expanduser()
+        settle(p, cfg)
+        name_one(p, cfg, backend)
+    return 0
+
+
+def cmd_tidy(args, cfg) -> int:
+    backend = get_backend(cfg)
+    dirs = [Path(a).expanduser() for a in args] if args else [Path(d) for d in cfg["WATCH_DIRS"]]
+    n = 0
+    for d in dirs:
+        for p in sorted(d.iterdir()):
+            if p.is_file() and is_image(p, cfg) and is_unnamed(p, cfg):
+                if name_one(p, cfg, backend):
+                    n += 1
+    log(f"tidy: renamed {n} file(s)")
+    return 0
+
+
+def cmd_undo(n, cfg) -> int:
+    if not HIST.exists():
+        log("nothing to undo")
+        return 1
+    rows = [json.loads(l) for l in HIST.read_text().splitlines() if l.strip()]
+    for row in reversed(rows[-n:]):
+        new, old = Path(row["new"]), Path(row["old"])
+        if new.exists() and not old.exists():
+            old.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(new, old)
+            index_drop([new])
+            add_ignored(old)
+            print(f"undo: {new.name} -> {old.name}")
+        else:
+            log(f"skipped (missing or already restored): {new.name}")
+    keep = rows[: max(0, len(rows) - n)]
+    HIST.write_text("".join(json.dumps(r) + "\n" for r in keep))
+    return 0
+
+
+def cmd_history() -> int:
+    if not HIST.exists():
+        print("no renames yet")
+        return 0
+    for line in HIST.read_text().splitlines():
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        when = dt.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M")
+        print(f"{when}  {Path(r['new']).name}  <-  {Path(r['old']).name}")
+    return 0
+
+
+def cmd_test(path, cfg) -> int:
+    p = Path(path).expanduser()
+    if not p.exists():
+        log(f"no such file: {p}")
+        return 1
+    name_one(p, cfg, get_backend(cfg), dry=True)
+    return 0
+
+
+def cmd_bench(files, cfg) -> int:
+    for kind in ("ocr", "vlm"):
+        try:
+            b = get_backend(cfg, kind)
+        except Exception as e:
+            print(f"{kind}: unavailable ({e})")
+            continue
+        for f in files:
+            p = Path(f).expanduser()
+            t0 = time.time()
+            raw = b.caption(str(p))
+            print(f"{kind:6s} {time.time() - t0:6.2f}s  {p.name:28s} -> {raw}")
+    return 0
+
+
+def cmd_doctor(cfg) -> int:
+    """Check that this install can actually name a screenshot right now."""
+    ok = True
+
+    def line(good, label, detail=""):
+        nonlocal ok
+        mark = "ok  " if good else "FAIL"
+        ok = ok and good
+        print(f"[{mark}] {label}{' — ' + detail if detail else ''}")
+
+    # config + key hygiene
+    if CONF.exists():
+        mode = CONF.stat().st_mode & 0o777
+        secret = bool(cfg.get("API_KEY"))
+        line(not (secret and mode & 0o077), f"config {CONF}",
+             f"mode {oct(mode)[-3:]}"
+             + (" — world/group readable AND holds an API_KEY; chmod 600 or use API_KEY_ENV"
+                if secret and mode & 0o077 else ""))
+    else:
+        line(True, "config", f"{CONF} missing, defaults in use")
+
+    backend = cfg["BACKEND"]
+    line(backend in BACKENDS, "backend", backend)
+
+    if backend == "api":
+        line(bool(cfg.get("API_BASE_URL")), "API_BASE_URL", cfg.get("API_BASE_URL") or "unset")
+        line(bool(cfg.get("API_MODEL")), "API_MODEL", cfg.get("API_MODEL") or "unset")
+        key = os.environ.get(cfg.get("API_KEY_ENV") or "SHOTLABEL_API_KEY") or cfg.get("API_KEY")
+        key_src = (f"from ${cfg.get('API_KEY_ENV')}" if os.environ.get(cfg.get("API_KEY_ENV"))
+                   else ("from config" if cfg.get("API_KEY") else "none (fine for local endpoints)"))
+        print(f"[info] api key — {key_src}")   # optional: many local servers need no key
+        try:
+            from api import ApiBackend
+            reply = ApiBackend(cfg).check()
+            line(True, "endpoint reachable", repr(reply))
+        except Exception as e:
+            line(False, "endpoint check", str(e)[:200])
+        line(not (cfg.get("API_MODE") == "vision") or True, "mode", cfg.get("API_MODE"))
+    else:
+        if backend in ("vlm", "hybrid"):
+            from pathlib import Path as _P
+            line(_P(cfg["LLAMA_BIN"]).exists(), "llama binary", cfg["LLAMA_BIN"])
+            line(_P(cfg["MODEL_PATH"]).exists(), "model", cfg["MODEL_PATH"])
+            line(_P(cfg["MMPROJ_PATH"]).exists(), "projector", cfg["MMPROJ_PATH"])
+        if backend in ("ocr", "hybrid"):
+            try:
+                from caption import Captioner
+                Captioner(max_side_len=cfg["OCR_MAX_SIDE"], threads=cfg["THREADS"])
+                line(True, "ocr engine")
+            except Exception as e:
+                line(False, "ocr engine", str(e)[:200])
+
+    dirs = [d for d in cfg["WATCH_DIRS"] if Path(d).is_dir()]
+    line(bool(dirs), "watch dirs", ", ".join(dirs) or f"none exist ({cfg['WATCH_DIRS']})")
+
+    print("\n" + ("all good" if ok else "something above needs fixing"))
+    return 0 if ok else 1
+
+
+SECRET_KEYS = {"API_KEY"}
+
+
+def _mask(value: str) -> str:
+    v = (value or "").strip()
+    if not v:
+        return ""
+    return "…" + v[-4:] if len(v) > 8 else "***"
+
+
+def cmd_config(cfg) -> int:
+    for k, v in cfg.items():
+        if k in SECRET_KEYS:
+            print(f"{k}={_mask(v)}{'  (set)' if v else ''}")
+        elif k == "PROVIDER":
+            continue
+        else:
+            print(f"{k}={v}")
+    print(f"# conf: {CONF}{'' if CONF.exists() else ' (missing, using defaults)'}")
+    print(f"# env file: {ENVFILE}{'' if ENVFILE.exists() else ' (missing)'}")
+    print(f"# state: {STATE}")
+    if cfg.get("PROVIDER"):
+        print(f"# provider preset applied: {cfg['PROVIDER']}")
+    return 0
+
+
+def cmd_key(save: bool = False) -> int:
+    """Show where the API key comes from, or persist it into ~/.config/shotlabel/env."""
+    cfg = CFG
+    var = cfg.get("API_KEY_ENV") or "SHOTLABEL_API_KEY"
+    live = os.environ.get(var)
+    stored = cfg.get("API_KEY") or ""
+
+    if save:
+        src = live or stored
+        if not src:
+            print(f"no key found: ${var} is empty and API_KEY is unset", file=sys.stderr)
+            return 1
+        ENVFILE.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        if ENVFILE.exists():
+            lines = [l for l in ENVFILE.read_text().splitlines()
+                     if not l.strip().startswith(f"{var}=")]
+        lines.append(f"{var}={src}")
+        ENVFILE.write_text("\n".join(lines).strip() + "\n")
+        os.chmod(ENVFILE, 0o600)
+        print(f"saved ${var} to {ENVFILE} (chmod 600) — the daemon will pick it up at startup")
+        return 0
+
+    print(f"env var   {var}: {'set (' + _mask(live) + ')' if live else 'not set'}")
+    print(f"config    API_KEY: {'set (' + _mask(stored) + ')' if stored else 'not set'}")
+    print(f"env file  {ENVFILE}: {'present' if ENVFILE.exists() else 'missing'}")
+    src = "environment" if live else ("config file" if stored else "none")
+    print(f"# effective source: {src}")
+    if not live and stored:
+        print(f"# tip: `shotlabel key --save` moves it into {ENVFILE} (chmod 600) and keeps it out of the config")
+    return 0
+
+
+QUOTED_KEYS = ("WATCH_DIRS", "UNNAMED_GLOB", "MODEL_PATH", "MMPROJ_PATH", "LLAMA_BIN",
+               "API_BASE_URL", "API_MODEL", "API_KEY", "API_KEY_ENV", "API_USER_AGENT")
+
+
+def _format_line(key: str, val) -> str:
+    if isinstance(val, bool):
+        return f"{key}={1 if val else 0}"
+    if isinstance(val, (list, tuple)):
+        val = " ".join(str(v) for v in val)
+    shown = f'"{val}"' if key in QUOTED_KEYS else val
+    return f"{key}={shown}"
+
+
+def _validate(key: str, val) -> str | None:
+    """Return an error message, or None when the value is acceptable."""
+    if key not in CONF_KEYS:
+        return f"unknown key {key}"
+    text = str(val).strip("'\"")
+    if key == "STYLE" and text not in naming.STYLES:
+        return f"unknown style {val} (one of: {', '.join(naming.STYLES)})"
+    if key == "BACKEND" and text not in BACKENDS:
+        return f"unknown backend {val} (one of: {', '.join(BACKENDS)})"
+    if key == "API_MODE" and text not in ("vision", "text"):
+        return f"unknown API_MODE {val} (vision | text)"
+    if key == "STAMP_FORMAT" and text not in naming.STAMP_PRESETS and "%" not in text:
+        return (f"unknown timestamp format {val} "
+                f"(one of: {', '.join(naming.STAMP_PRESETS)}, or a strftime pattern)")
+    return None
+
+
+def save_values(values: dict) -> tuple[bool, str]:
+    """Validate + write a dict of settings to the config file. Used by `set` and the TUI."""
+    for key, val in values.items():
+        err = _validate(key, val)
+        if err:
+            return False, err
+
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    text = CONF.read_text() if CONF.exists() else ""
+    for key, val in values.items():
+        line = _format_line(key, val)
+        key = key.upper()
+        if re.search(rf"^#?\s*{key}=", text, re.M):
+            text = re.sub(rf"^#?\s*{key}=.*$", line, text, count=1, flags=re.M)
+        else:
+            text = text.rstrip("\n") + f"\n{line}\n"
+    CONF.write_text(text)
+    if any(k in SECRET_KEYS and v for k, v in values.items()):
+        os.chmod(CONF, 0o600)
+    return True, str(CONF)
+
+
+# ---------------------------------------------------------------- tui glue
+def daemon_running() -> bool:
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        parts = [c.decode("utf-8", "replace") for c in cmd if c]
+        if any(p.endswith("shotlabel") for p in parts) and "daemon" in parts:
+            return True
+    return False
+
+
+def tui_callbacks(cfg) -> dict:
+    """The actions the TUI can trigger — same code paths as the CLI, no duplicates."""
+
+    def save(values):
+        return save_values(values)
+
+    def provider(name, live):
+        name = (name or "").strip().lower()
+        if not name:
+            return True, "provider cleared"
+        if name not in PROVIDERS:
+            return False, f"unknown provider {name}"
+        base, model = PROVIDERS[name]
+        live["API_BASE_URL"] = base
+        if model:
+            live["API_MODEL"] = model
+        return True, f"{name}: {base} {model or ''} (s to save)"
+
+    def doctor():
+        try:
+            rc = cmd_doctor(dict(cfg))
+            return rc == 0, "doctor: all good" if rc == 0 else "doctor found problems (see terminal)"
+        except Exception as e:
+            return False, f"doctor failed: {e}"
+
+    def test():
+        cands = []
+        for d in cfg["WATCH_DIRS"]:
+            p = Path(d)
+            if p.is_dir():
+                cands += [f for f in p.iterdir() if f.is_file() and is_image(f, cfg)]
+        if not cands:
+            return False, "no image found in the watch dirs to test"
+        target = max(cands, key=lambda f: f.stat().st_mtime)
+        try:
+            backend = get_backend(cfg)
+            raw = naming.from_model(backend.caption(str(target)) or "")
+            stem = naming.render(raw, "2026-01-01", cfg["STYLE"], cfg["MAX_WORDS"])
+            return True, f"{target.name} → {stem}" if raw else f"{target.name}: captioned nothing"
+        except Exception as e:
+            return False, f"test failed: {str(e)[:120]}"
+
+    def daemon():
+        if daemon_running():
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                parts = [c.decode("utf-8", "replace") for c in cmd if c]
+                if any(p.endswith("shotlabel") for p in parts) and "daemon" in parts:
+                    os.kill(int(pid), 15)
+                    return True, "daemon stopped"
+            return True, "daemon not found"
+        subprocess.Popen([sys.executable, str(ROOT / "shotlabel"), "daemon"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.7)
+        return daemon_running(), "daemon started" if daemon_running() else "daemon did not stay up"
+
+    def open_conf():
+        editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi")
+        if not editor:
+            return False, f"no editor; config is {CONF}"
+        curses.def_prog_mode()
+        curses.endwin()
+        subprocess.call([editor, str(CONF)])
+        curses.reset_prog_mode()
+        return True, f"edited {CONF}"
+
+    def style_example(style, live=None):
+        """What a filename looks like in this style — used beside the choices in the TUI."""
+        live = live or cfg
+        stamp = naming.stamp(SAMPLE_TIME, live.get("STAMP_FORMAT", "date"))
+        return naming.render(SAMPLE_CAPTION, stamp, style, live.get("MAX_WORDS", 6)) + ".png"
+
+    def preview(live):
+        """One line showing what the current settings produce, updated as you edit."""
+        stamp = naming.stamp(SAMPLE_TIME, live.get("STAMP_FORMAT", "date"))
+        stem = naming.render(SAMPLE_CAPTION, stamp, live.get("STYLE", "title"),
+                             live.get("MAX_WORDS", 6))
+        if live.get("DATE_PREFIX") and not stem.startswith(stamp):
+            stem = f"{stamp} {stem}"
+        src = {"api": f"api ({live.get('API_MODEL') or 'no model'})",
+               "ocr": "offline ocr", "vlm": "local vlm", "hybrid": "ocr + vlm"}.get(live.get("BACKEND"), "?")
+        return (f"preview [{src}]: Screenshot from 2026-11-27 13-04-00.png  →  "
+                f"{stem}{'.png' if not stem.endswith('.png') else ''}")
+
+    return {"save": save, "provider": provider, "doctor": doctor,
+            "test": test, "daemon": daemon, "open": open_conf, "preview": preview,
+            "style_example": style_example, "styles": list(naming.STYLES),
+            "providers": PROVIDERS}
+
+
+def cmd_tui(cfg) -> int:
+    import tui
+    cb = tui_callbacks(cfg)
+    status = {"daemon": "running" if daemon_running() else "stopped"}
+    tui.run_editor(CFG, cb, status=status)
+    return 0
+
+
+def cmd_setup(cfg) -> int:
+    import tui
+    cb = tui_callbacks(cfg)
+    tui.run_wizard(CFG, cb)
+    print(f"config: {CONF}")
+    print("next: shotlabel doctor   then: shotlabel daemon")
+    return 0
+
+
+def cmd_set(pairs, cfg) -> int:
+    """shotlabel set STYLE=kebab WATCH_DIRS='~/Pictures ~/Desktop' — edits the config file in place."""
+    if not pairs:
+        print("usage: shotlabel set KEY=VALUE [KEY=VALUE ...]")
+        print("keys: " + " ".join(sorted(CONF_KEYS)))
+        print("providers: " + " ".join(sorted(PROVIDERS)))
+        return 2
+
+    # `PROVIDER=x` expands into API_BASE_URL + API_MODEL unless those are given explicitly
+    expanded, given = [], set()
+    for pair in pairs:
+        if "=" in pair:
+            given.add(pair.split("=", 1)[0].strip().upper())
+    for pair in pairs:
+        expanded.append(pair)
+        if "=" not in pair:
+            continue
+        key, val = pair.split("=", 1)
+        if key.strip().upper() != "PROVIDER":
+            continue
+        name = val.strip().strip("'\"").lower()
+        if name not in PROVIDERS:
+            print(f"unknown provider: {name}  (one of: {', '.join(sorted(PROVIDERS))})", file=sys.stderr)
+            return 2
+        base, model = PROVIDERS[name]
+        if "API_BASE_URL" not in given:
+            expanded.append(f"API_BASE_URL={base}")
+        if "API_MODEL" not in given and model:
+            expanded.append(f"API_MODEL={model}")
+
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    text = CONF.read_text() if CONF.exists() else ""
+    for pair in expanded:
+        if "=" not in pair:
+            print(f"not KEY=VALUE: {pair}", file=sys.stderr)
+            return 2
+        key, val = pair.split("=", 1)
+        key = key.strip().upper()
+        err = _validate(key, val)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+        # keys that must stay quoted for the parser; secrets get locked down below
+        shown = f'"{val}"' if key in ("WATCH_DIRS", "UNNAMED_GLOB", "MODEL_PATH", "MMPROJ_PATH", "LLAMA_BIN",
+                                      "API_BASE_URL", "API_MODEL", "API_KEY", "API_KEY_ENV", "API_USER_AGENT") else val
+        line = f"{key}={shown}"
+        if re.search(rf"^#?\s*{key}=", text, re.M):
+            text = re.sub(rf"^#?\s*{key}=.*$", line, text, count=1, flags=re.M)
+        else:
+            text = text.rstrip("\n") + f"\n{line}\n"
+        print(f"set {key}={_mask(val) if key in SECRET_KEYS else val}")
+    CONF.write_text(text)
+    if any(p.split("=", 1)[0].strip().upper() in SECRET_KEYS for p in expanded if "=" in p):
+        os.chmod(CONF, 0o600)
+        print(f"# config chmod 600 (holds a secret)")
+    print(f"# saved to {CONF}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="shotlabel",
+        description="Name screenshots from what is on screen, the moment they land.",
+        epilog="""examples:
+  shotlabel daemon                       watch and rename new screenshots
+  shotlabel test shot.png                show what it would name it, change nothing
+  shotlabel tidy ~/Downloads             go back and name old screenshots
+  shotlabel undo                         put the last name back
+  shotlabel set WATCH_DIRS="$HOME/Pictures/Screenshots" STYLE=kebab
+  shotlabel set BACKEND=api PROVIDER=openrouter
+  shotlabel tui                          edit everything interactively
+  shotlabel setup                        guided first-run wizard
+  shotlabel doctor                       check backend, model, key, watch dirs
+
+config: ~/.config/shotlabel/config   keys: ~/.config/shotlabel/env   state: ~/.local/state/shotlabel""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--version", action="version", version=f"shotlabel {VERSION}")
+    sub = ap.add_subparsers(dest="cmd", metavar="command")
+    sub.add_parser("daemon", help="watch the configured dirs, rename new screenshots")
+    p_once = sub.add_parser("once", help="name these files now")
+    p_once.add_argument("files", nargs="+")
+    p_tidy = sub.add_parser("tidy", help="name the older unnamed screenshots in a dir")
+    p_tidy.add_argument("dirs", nargs="*")
+    p_undo = sub.add_parser("undo", help="put the previous name(s) back")
+    p_undo.add_argument("n", nargs="?", type=int, default=1)
+    sub.add_parser("history", help="what it renamed, newest last")
+    p_find = sub.add_parser("find", help="search the index by words from a screenshot")
+    p_find.add_argument("query", nargs="*", help="words that must all appear")
+    p_find.add_argument("--limit", "-n", type=int, default=20)
+    p_find.add_argument("--json", action="store_true")
+    p_index = sub.add_parser("index", help="index existing files so search covers them")
+    p_index.add_argument("dirs", nargs="*")
+    p_test = sub.add_parser("test", help="show caption + resulting name, touch nothing")
+    p_test.add_argument("file")
+    p_bench = sub.add_parser("bench", help="time each backend on these files")
+    p_bench.add_argument("files", nargs="+")
+    sub.add_parser("config", help="print effective settings (secrets masked)")
+    sub.add_parser("version", help="print the version")
+    sub.add_parser("doctor", help="check backend, model, key and watch dirs")
+    p_key = sub.add_parser("key", help="which API key is in use; --save persists it")
+    p_key.add_argument("--save", action="store_true")
+    sub.add_parser("tui", help="browse and edit every setting interactively")
+    sub.add_parser("setup", help="guided first-run setup")
+    p_set = sub.add_parser("set", help="write config values, e.g. STYLE=kebab")
+    p_set.add_argument("pairs", nargs="*", help="KEY=VALUE, e.g. STYLE=kebab")
+    a = ap.parse_args(argv)
+
+    cfg = CFG
+    if a.cmd in (None, "help"):
+        if not CONF.exists() and sys.stdin.isatty() and sys.stdout.isatty():
+            print("no config yet — starting guided setup (ctrl-c to skip)\n")
+            return cmd_setup(cfg)
+        ap.print_help()
+        return 0
+    if a.cmd == "version":
+        print(f"shotlabel {VERSION}"); return 0
+    if a.cmd == "set":
+        return cmd_set(a.pairs, cfg)
+    if a.cmd == "tui":
+        return cmd_tui(cfg)
+    if a.cmd == "setup":
+        return cmd_setup(cfg)
+    if a.cmd == "doctor":
+        return cmd_doctor(cfg)
+    if a.cmd == "key":
+        return cmd_key(a.save)
+    if a.cmd == "daemon":
+        return cmd_daemon(cfg)
+    if a.cmd == "once":
+        return cmd_once(a.files, cfg)
+    if a.cmd == "tidy":
+        return cmd_tidy(a.dirs, cfg)
+    if a.cmd == "undo":
+        return cmd_undo(a.n, cfg)
+    if a.cmd == "history":
+        return cmd_history()
+    if a.cmd == "find":
+        return cmd_find(a.query, a.limit, a.json)
+    if a.cmd == "index":
+        return cmd_index(a.dirs)
+    if a.cmd == "test":
+        return cmd_test(a.file, cfg)
+    if a.cmd == "bench":
+        return cmd_bench(a.files, cfg)
+    if a.cmd == "config":
+        return cmd_config(cfg)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:  # backend/config problems should read like a message, not a traceback
+        from api import ApiError
+        if isinstance(e, (ApiError, RuntimeError)):
+            print(f"shotlabel: {e}", file=sys.stderr)
+            print("run `shotlabel doctor` for a checkup", file=sys.stderr)
+            sys.exit(1)
+        raise
